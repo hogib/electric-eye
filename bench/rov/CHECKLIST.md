@@ -43,6 +43,13 @@ From the lab visits of 2026-11-09 to 11-25; `rov.sh check` tells you what is tru
    Installing on the Pi is the lab's decision, not the bench's: cases whose tools are
    missing are skipped and say so.
 3. For latency: a screen the camera can be pointed at. The laptop's own is enough.
+4. For `quality` (what the other enhancement methods cost on the Pi): the Python
+   packages and the clips, fetched here because the Pi has no internet over the tether:
+   ```sh
+   bench/rov/rov.sh quality-kit      # about 360 MB in builddir/bench/quality-kit
+   ```
+   It assumes the Pi's `python3` is 3.12 (Ubuntu 24.04); `check` says what it is, and
+   `PI_PYTHON=` makes a kit for another.
 
 ## At the lab
 
@@ -77,6 +84,16 @@ This is the table for the paper's "real-time" claim, and the replacement for the
 x86-only figures in `docs/effects.md`. Timed by `ee_run`, which links eeye's own
 sources; the cases with `eeye` in them also log eeye's own `effects:` line, which is the
 shipped binary's figure.
+
+```sh
+bench/rov/rov.sh quality    # every enhancement method on five clips, on the Pi -> quality-pi/
+```
+What `eeye`'s auto visibility and the published methods cost per frame on the Pi: the
+only column of the quality comparison that depends on the machine. Run it after `quiet`
+and `camera`, with nothing else running; it takes up to an hour, nearly all of it in
+fusion and UDCP. It also runs the Pi's build of eeye and the laptop's over the camera's
+clip and says whether the pictures are the same (`same-picture.txt`), which is what lets
+the laptop's quality scores stand for the Pi. Not yet run on the Pi: dry run only.
 
 ```sh
 bench/rov/rov.sh all 120    # every case, two minutes each, with a cool-down between

@@ -7,6 +7,8 @@
 #   bench/rov/rov.sh quiet                 stop the Pi's own eeye/hellion and apt timers (sudo: asks you)
 #   bench/rov/rov.sh camera                the camera's formats, and a clip of real frames for `effects`
 #   bench/rov/rov.sh effects               what each effect costs on the Pi, 1/2/4 threads
+#   bench/rov/rov.sh quality-kit           fetch what `quality` needs (at home: it needs the internet)
+#   bench/rov/rov.sh quality               time the enhancement methods on the Pi, and compare eeye's pictures
 #   bench/rov/rov.sh run CASE [SECONDS] [--g2g]
 #   bench/rov/rov.sh all [SECONDS] [--g2g] every case the vehicle can run
 #   bench/rov/rov.sh start CASE            only the Pi's side of a case, left running (for tests by hand)
@@ -52,6 +54,10 @@
 #   OUT=~/eeye-results/<date>-rov
 #   LATENCY_DIR=latency         where under OUT the --g2g runs go
 #   VERSION=0.3.4               the release whose binaries go to the Pi
+#   QCLIPS="a.avi b.avi ..."    the clips `quality` times the methods on
+#                               (default: the first of each kind in Brackish)
+#   QSECONDS=20                 how much of each clip (about 2 GB at 20 s)
+#   PI_PYTHON=3.12              the Pi's python3, for `quality-kit`
 set -u
 set -o pipefail
 
@@ -65,6 +71,9 @@ PORT=${PORT:-5710}
 VERSION=${VERSION:-0.3.4}
 OUT=${OUT:-$HOME/eeye-results/$(date +%F)-rov}
 KIT=$REPO/builddir/bench/kit
+QKIT=${QKIT:-$REPO/builddir/bench/quality-kit}
+QSECONDS=${QSECONDS:-20}
+PI_PYTHON=${PI_PYTHON:-3.12}
 RDIR=eeye-bench               # on the Pi, under its home
 LRUN=$OUT/.run                # this end's pid files and private frame bus
 # Not in `all`: one stack sends, the other receives, to tell which end a
@@ -135,6 +144,7 @@ skew=\$(( \$(date +%s) - $(date +%s) )); [ \${skew#-} -gt 5 ] && echo "!! the Pi
 echo "temperature: \$(awk '{printf "%.1f C", \$1/1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
 echo "governor: \$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
 echo "load: \$(cut -d' ' -f1-3 /proc/loadavg)"
+echo "memory: \$(awk '/MemTotal/{t=\$2} /MemAvailable/{a=\$2} END{printf "%.1f GB, %.1f GB available", t/1048576, a/1048576}' /proc/meminfo); \$(python3 -V 2>&1)"
 echo "installed eeye, hellion: \$(systemctl is-active eeye hellion 2>/dev/null | paste -sd' ')"
 echo "apt timers: \$(systemctl is-active apt-daily.timer apt-daily-upgrade.timer 2>/dev/null | paste -sd' ')"
 # unattended-upgrade-shutdown is a waiter that is always there and idle: not it.
@@ -299,6 +309,103 @@ temps = [r["temp_after_c"] for r in rows if r["temp_after_c"] is not None]
 if temps: print("temperature during the run: up to %.1f C" % max(temps))
 EOF
   say "saved: $OUT/effects.jsonl, effects.txt"
+}
+
+# ---- quality -----------------------------------------------------------------
+
+# What `quality` needs on the Pi, which has no internet over the tether and
+# no pip to count on: the Python packages unpacked into a folder, the
+# script, and the clips. Made at home.
+cmd_quality_kit() {
+  local arch=${1:-} pyv=$PI_PYTHON plat clips c
+  if [ -z "$arch" ]; then [ "$ROV" = local ] && arch=$(uname -m) || arch=aarch64; fi
+  [ "$ROV" = local ] && pyv=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+  case $arch in
+  aarch64) plat=aarch64-manylinux_2_28 ;;
+  x86_64) plat=x86_64-manylinux_2_28 ;;
+  *) die "no quality kit for a $arch Pi" ;;
+  esac
+  clips=${QCLIPS:-}
+  if [ -z "$clips" ]; then
+    for c in "$HOME"/data/brackish/dataset/videos/*/; do
+      clips="$clips $(ls "$c"*.avi 2>/dev/null | head -1)"
+    done
+  fi
+  [ -n "${clips// /}" ] || die "no clips: set QCLIPS (see bench/README.md, data for the quality part)"
+  rm -rf "$QKIT"; mkdir -p "$QKIT/site" "$QKIT/clips"
+  uv pip install --quiet --target "$QKIT/site" --python-platform "$plat" --python-version "$pyv" \
+    --only-binary :all: numpy opencv-contrib-python-headless scikit-image ||
+    die "could not fetch the Python packages for $plat, python $pyv"
+  for c in $clips; do cp "$c" "$QKIT/clips/" || die "no clip $c"; done
+  cp "$HERE/../quality/quality.py" "$QKIT/"
+  echo "$arch" >"$QKIT/ARCH"; echo "$pyv" >"$QKIT/PYTHON"
+  {
+    say "quality kit made $(date -Is) from $(git -C "$REPO" describe --tags --always --dirty), for $plat, python $pyv"
+    (cd "$QKIT/site" && ls -d ./*.dist-info | sed 's|^\./||; s|\.dist-info$||' | paste -sd' ')
+    say "clips: $(ls "$QKIT/clips" | paste -sd' ')"
+  } >"$QKIT/KIT"
+  cat "$QKIT/KIT"; say "$(du -sh "$QKIT" | cut -f1) in $QKIT"
+}
+
+cmd_quality() {
+  need_out
+  local arch d=$OUT/quality-pi
+  arch=$(remote_arch) || die "cannot ask the Pi its architecture"
+  [ -f "$QKIT/KIT" ] && [ "$(cat "$QKIT/ARCH")" = "$arch" ] ||
+    die "no quality kit for $arch in $QKIT: rov.sh quality-kit, where there is internet"
+  # The kit is large: copied once, and again only if it was remade.
+  if [ "$(echo "cat ~/$RDIR/quality/KIT 2>/dev/null" | R)" != "$(cat "$QKIT/KIT")" ]; then
+    say "Copying the quality kit to the Pi ($(du -sh "$QKIT" | cut -f1))..."
+    echo "rm -rf ~/$RDIR/quality" | R
+    PUT "$QKIT" "$RDIR/quality" || die "copy to the Pi failed"
+  fi
+  say "Timing every method on the Pi, one clip at a time (fusion alone takes seconds a frame: allow an hour)..."
+  R <<EOF || die "the quality run failed on the Pi (rov.sh deploy first? QSECONDS=10 if it ran out of memory)"
+cd ~/$RDIR/quality || exit 1
+[ -x ../ee_run ] || { echo "no ee_run on the Pi: rov.sh deploy" >&2; exit 1; }
+have=\$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+[ "\$have" = "\$(cat PYTHON)" ] || { echo "the Pi's python3 is \$have, the kit is for \$(cat PYTHON): PI_PYTHON=\$have rov.sh quality-kit" >&2; exit 1; }
+avail=\$(awk '/MemAvailable/{print int(\$2/1024)}' /proc/meminfo)
+[ "\$avail" -ge \$(( $QSECONDS * 130 )) ] || { echo "\$avail MB of memory available on the Pi, too little for $QSECONDS s of a clip: a smaller QSECONDS" >&2; exit 1; }
+temp() { awk '{printf "%.1f", \$1/1000}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo unknown; }
+rm -rf out; mkdir out
+{
+  echo "\$({ tr -d '\\0' < /proc/device-tree/model; } 2>/dev/null || uname -m), \$(nproc) cores, governor \$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
+  echo "python \$(python3 -V 2>&1 | cut -d' ' -f2); \$(sed -n 2p KIT)"
+  echo "threads: OpenCV's and OpenMP's defaults (every core); $QSECONDS s of each clip at 1280x720"
+  echo "installed eeye, hellion: \$(systemctl is-active eeye hellion 2>/dev/null | paste -sd' ')"
+  echo "started \$(date -Is), \$(temp) C, load \$(cut -d' ' -f1 /proc/loadavg)"
+} > out/env.txt
+EE_RUN=\$PWD/../ee_run PYTHONPATH=\$PWD/site python3 quality.py video --clip clips --out out --seconds $QSECONDS --jobs 1 > out/run.log || { tail -5 out/run.log >&2; exit 1; }
+echo "ended \$(date -Is), \$(temp) C, throttled \$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2)" >> out/env.txt
+# eeye's own pictures, to compare with this laptop's build of it.
+[ -s ../run/clip.yuv ] && OMP_WAIT_POLICY=passive ../ee_run -c ../cases/01-auto-vis.json -s 1280x720 ../run/clip.yuv out/auto-vis.yuv > /dev/null
+exit 0
+EOF
+  rm -rf "$d"; GET "$RDIR/quality/out" "$d" || die "could not fetch the results"
+  cat "$d/env.txt" "$d/summary.md"
+  # Does eeye make the same picture on the Pi (NEON) as here? The quality
+  # scores come from this laptop's build; this says whether they carry over.
+  if [ -s "$d/auto-vis.yuv" ] && GET "$RDIR/run/clip.yuv" "$LRUN/clip.yuv" && [ -x "$REPO/builddir/bench/ee_run" ]; then
+    OMP_WAIT_POLICY=passive "$REPO/builddir/bench/ee_run" -c "$HERE/effects/01-auto-vis.json" -s 1280x720 "$LRUN/clip.yuv" "$LRUN/auto-vis.yuv" >/dev/null &&
+      uv run --quiet --with numpy python - "$d/auto-vis.yuv" "$LRUN/auto-vis.yuv" <<'EOF' | tee "$d/same-picture.txt"
+import sys
+import numpy as np
+a, b = (np.fromfile(p, np.uint8) for p in sys.argv[1:3])
+if a.size != b.size:
+    sys.exit("eeye's output differs in length between the Pi and here: %d and %d bytes" % (a.size, b.size))
+d = np.abs(a.astype(np.int16) - b)
+print("eeye auto visibility, the Pi's build against this laptop's, on the Pi's clip (%d frames): "
+      "%s; %.4f%% of samples differ, by at most %d of 255 (mean %.4f)"
+      % (a.size // 1843200, "identical" if not d.any() else "not identical",
+         100.0 * np.count_nonzero(d) / d.size, d.max(), d.mean()))
+EOF
+    rm -f "$d/auto-vis.yuv" "$LRUN/clip.yuv" "$LRUN/auto-vis.yuv"
+  else
+    rm -f "$d/auto-vis.yuv"
+    say "!! eeye's pictures were not compared (no clip on the Pi: rov.sh camera; or no ee_run here: make -C bench)"
+  fi
+  say "saved: $d"
 }
 
 # ---- run ----------------------------------------------------------------------
@@ -546,11 +653,13 @@ quiet) cmd_quiet ;;
 restore) cmd_restore ;;
 camera) cmd_camera ;;
 effects) cmd_effects ;;
+quality-kit) shift; cmd_quality_kit "$@" ;;
+quality) cmd_quality ;;
 run) shift; cmd_run "$@" ;;
 all) shift; cmd_all "$@" ;;
 start) cmd_stop; rov_script "${2:-}" | R ;;
 view) cmd_view ;;
 stop) cmd_stop ;;
 status) cmd_status ;;
-*) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+*) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

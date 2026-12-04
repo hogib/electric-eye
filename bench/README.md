@@ -34,7 +34,7 @@ folders are results and which are void; quote from there.
 | A restart of the laptop's side; the tether unplugged | done by hand, timed from logs: frames arriving, not whether each was undamaged |
 | A keyframe request | **not tested**: the bench's two ends have no control link, so none is ever sent |
 | Quality on stills (`quality.py images`) | run on UIEB's 890 pictures (2026-11-28, `~/eeye-results/quality-uieb/`) |
-| Quality on video (`quality.py video`) | runs on synthetic pictures; no real clip yet |
+| Quality on video (`quality.py video`) | run on Brackish's 89 clips at 1280x720 and on two AQUALOC sequences at their own size (2026-12-04, `~/eeye-results/quality-brackish/`, `quality-brackish-timed/`, `quality-aqualoc/`); none is the vehicle's own footage. Its times are this laptop's: the Pi's come from `rov.sh quality`, not yet run there |
 | Transport under packet loss and delay | **not built**: it needs `tc netem`, so root, and a design for what is compared |
 | A learned baseline (FUnIE-GAN or similar) | **not wired in**: the `--external` hook is there, the model is not |
 
@@ -131,6 +131,8 @@ None is in the repository: the standard sets are not ours to redistribute.
 | UIEB (890 pictures with references, 60 without) | `images`, with PSNR/SSIM | <https://li-chongyi.github.io/proj_benchmark.html> (non-commercial, academic use) | `--data raw-890 --ref reference-890` |
 | U45, RUIE | `images`, no references | their GitHub repositories | `--data DIR` |
 | UVEB (video pairs, CVPR 2024) | `video` | <https://github.com/yzbouc/UVEB> | `--clip FILE` per clip |
+| Brackish (89 clips, 1080p colour, 15 fps, turbid water; CC BY-SA 4.0) | `video` | <https://www.kaggle.com/datasets/aalborguniversity/brackish-dataset> | `--clip` the folders of clips, `--jobs 2` (about 2 GB a job) |
+| AQUALOC (ROV sequences, monochrome frames, 20 fps; no licence stated, citation asked) | `video` | <https://www.lirmm.fr/aqualoc/> | `--clip` a sequence's frame folder, `--fps 20 --size native` |
 | The vehicle's own footage | `video` | a recording from a dive, or `rov.sh camera`'s clip for a first look | `--clip FILE` |
 
 References in UIEB are the best of twelve methods' outputs as chosen by people, not

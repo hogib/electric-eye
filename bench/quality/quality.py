@@ -6,16 +6,20 @@
 """quality: eeye's auto visibility against published enhancement methods.
 
     uv run bench/quality/quality.py images --data RAW_DIR [--ref REF_DIR] --out OUT
-    uv run bench/quality/quality.py video  --clip CLIP.mp4 --out OUT [--seconds 20]
+    uv run bench/quality/quality.py video  --clip CLIP.mp4 ... --out OUT [--seconds 20]
+                                           [--size native] [--fps 20] [--jobs 6]
 
 `images` runs every method over a folder of underwater pictures and scores
 each result: UCIQE and UIQM (no reference needed), PSNR and SSIM where
 --ref holds a reference picture of the same name (UIEB's do), the number
 of ORB keypoints (a stand-in for "can a vision task use this"), and the
-time the method took at that picture's size. `video` runs them over a
-clip scaled to 1280x720, frame by frame as a live system would, and
-measures what stills cannot: flicker, features matched from one frame to
-the next, and the time per frame at the size eeye runs at.
+time the method took at that picture's size. `video` runs them over
+clips scaled to 1280x720 (or --size), frame by frame as a live system
+would, and measures what stills cannot: flicker, features matched from
+one frame to the next, and the time per frame at the size eeye runs at.
+A clip is a video file or a folder of numbered pictures (--fps); several
+are given as arguments or as a folder of them, and the summary is then
+the mean over the clips, with each clip's figures in per-clip.csv.
 
 The methods
   identity          the input through eeye's own 4:2:2 frame format and
@@ -67,7 +71,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-EE_RUN = os.path.join(REPO, "builddir", "bench", "ee_run")
+# EE_RUN: another build of it, as on the vehicle's Pi (rov.sh quality).
+EE_RUN = os.environ.get("EE_RUN") or os.path.join(REPO, "builddir", "bench", "ee_run")
 EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
 
 
@@ -516,22 +521,45 @@ def score(name, method, img, out, ref, ms):
     return row
 
 
-def cmd_video(a):
-    os.makedirs(a.out, exist_ok=True)
-    cap = cv2.VideoCapture(a.clip)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    frames = []
-    while len(frames) < int(a.seconds * fps):
-        ok, fr = cap.read()
-        if not ok:
-            break
-        frames.append(cv2.resize(fr, (1280, 720),
-                                 interpolation=cv2.INTER_AREA))
-    if len(frames) < 3:
-        sys.exit("quality: could not read frames from " + a.clip)
+def read_clip(path, a):
+    """A clip's frames and frame rate. path is a video file, or a folder of
+    numbered pictures (a dataset's frame sequence) played at --fps."""
+    if os.path.isdir(path):
+        names = sorted(n for n in os.listdir(path) if n.lower().endswith(EXTS))
+        fps = a.fps
+        names = names[int(a.start * fps):int((a.start + a.seconds) * fps)]
+        frames = [cv2.imread(os.path.join(path, n), cv2.IMREAD_COLOR)
+                  for n in names]
+        frames = [f for f in frames if f is not None]
+    else:
+        cap = cv2.VideoCapture(path)
+        fps = cap.get(cv2.CAP_PROP_FPS) or a.fps
+        frames, skip = [], int(a.start * fps)
+        while len(frames) < int(a.seconds * fps):
+            ok, fr = cap.read()
+            if not ok:
+                break
+            if skip > 0:
+                skip -= 1
+                continue
+            frames.append(fr)
+    if a.size != "native":
+        w, h = (int(x) for x in a.size.lower().split("x"))
+        frames = [fr if fr.shape[1] == w and fr.shape[0] == h else
+                  cv2.resize(fr, (w, h), interpolation=cv2.INTER_AREA
+                             if fr.shape[1] >= w else cv2.INTER_LINEAR)
+                  for fr in frames]
+    return [even(fr) for fr in frames], fps
+
+
+def video_one(job):
+    """Every method over one clip. Returns its rows, or an error string."""
+    clip, a, timed_run = job
+    frames, fps = read_clip(clip, a)
+    if len(frames) < 4:
+        return "could not read frames from " + clip
+    name = os.path.basename(os.path.normpath(clip))
     methods = a.methods.split(",") if a.methods else ALL
-    keys = ["flicker", "flicker_vs_input", "flicker_rel_vs_input", "matches",
-            "matches_vs_input", "uciqe", "ms_mean", "ms_p99"]
     rows, base = [], {}
     for m in ["identity"] + [x for x in methods if x != "identity"]:
         if m in EE_METHODS:
@@ -561,34 +589,97 @@ def cmd_video(a):
         if m == "identity":
             base = {"flicker": flicker, "matches": matches, "rel": rel}
         rows.append({
+            "clip": name, "frames": len(frames),
+            "size": "%dx%d" % (frames[0].shape[1], frames[0].shape[0]),
             "method": m, "flicker": flicker,
             "flicker_vs_input": flicker / max(base["flicker"], 1e-6),
             "flicker_rel_vs_input": rel / max(base["rel"], 1e-6),
             "matches": matches,
             "matches_vs_input": matches / max(base["matches"], 1e-6),
             "uciqe": float(np.mean([uciqe(o) for o in outs[::10]])),
-            "ms_mean": ms_mean, "ms_p99": ms_p99})
+            # Clips run side by side share the processor: no times then.
+            "ms_mean": ms_mean if timed_run else None,
+            "ms_p99": ms_p99 if timed_run else None})
         if a.save:
+            d = os.path.join(a.out, os.path.splitext(name)[0])
+            os.makedirs(d, exist_ok=True)
             h, w = outs[0].shape[:2]
-            vw = cv2.VideoWriter(os.path.join(a.out, m + ".mp4"),
+            vw = cv2.VideoWriter(os.path.join(d, m + ".mp4"),
                                  cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
             for o in outs:
                 vw.write(o)
             vw.release()
-        print("%s done" % m, file=sys.stderr)
-    if methods and "identity" not in methods:
+    print("%s done" % name, file=sys.stderr)
+    return rows
+
+
+def cmd_video(a):
+    os.makedirs(a.out, exist_ok=True)
+    clips = []
+    for c in a.clip:
+        # A folder of clips, a folder of one clip's frames, or a file.
+        inside = sorted(os.listdir(c)) if os.path.isdir(c) else []
+        if inside and not any(n.lower().endswith(EXTS) for n in inside):
+            clips += [os.path.join(c, n) for n in inside]
+        else:
+            clips.append(c)
+    jobs = max(1, min(a.jobs, len(clips)))
+    work = [(c, a, jobs == 1) for c in clips]
+    if jobs == 1:
+        results = [video_one(w) for w in work]
+    else:
+        import multiprocessing
+        os.environ["OMP_NUM_THREADS"] = str(max(1, (os.cpu_count() or 1) // jobs))
+        cv2.setNumThreads(1)
+        with multiprocessing.Pool(jobs) as pool:
+            results = pool.map(video_one, work, chunksize=1)
+    rows = []
+    for r in results:
+        if isinstance(r, str):
+            print("quality: " + r, file=sys.stderr)
+        else:
+            rows += r
+    if not rows:
+        sys.exit("quality: no clip could be read")
+    keys = ["flicker", "flicker_vs_input", "flicker_rel_vs_input", "matches",
+            "matches_vs_input", "uciqe", "ms_mean", "ms_p99"]
+    with open(os.path.join(a.out, "per-clip.csv"), "w", newline="") as f:
+        wr = csv.DictWriter(f, ["clip", "frames", "size", "method"] + keys)
+        wr.writeheader()
+        wr.writerows(rows)
+    n = len({r["clip"] for r in rows})
+    if n > 1:
+        # Over many clips the summary's ratios are of the means: a mean of
+        # per-clip ratios is ruled by the clips whose input has next to
+        # nothing to match. per-clip.csv keeps each clip's own ratio.
+        def mean(m, k):
+            v = [r[k] for r in rows if r["method"] == m]
+            return sum(v) / len(v)
+        rows = [dict(r) for r in rows]
+        for k in ("flicker", "matches"):
+            ratio = {m: mean(m, k) / max(mean("identity", k), 1e-6)
+                     for m in {r["method"] for r in rows}}
+            for r in rows:
+                r[k + "_vs_input"] = ratio[r["method"]]
+    if a.methods and "identity" not in a.methods.split(","):
         rows = [r for r in rows if r["method"] != "identity"] or rows
+    sizes = sorted({r["size"] for r in rows})
     summarise(rows, keys, a.out,
-              "Enhancement on video: %s (%d frames, 1280x720)" %
-              (a.clip, len(frames)),
+              "Enhancement on video: %s (%d frames, %s)" %
+              (a.clip[0] if n == 1 else "%d clips, means over the clips" % n,
+               sum(r["frames"] for r in rows if r["method"] == rows[0]["method"]),
+               ", ".join(sizes)),
               "flicker: mean change of an 8x8 grid of tile brightnesses "
               "between consecutive frames, in grey levels (lower is "
               "steadier); _vs_input is that over the untouched clip's, so 1.0 "
               "adds none; _rel_ divides each by its own picture's contrast "
               "first, so a contrast gain alone does not count as flicker. "
               "matches: ORB features matched between frames three "
-              "apart (higher helps tracking); _vs_input likewise. ms: per "
-              "1280x720 frame on this machine, mean and 99th percentile.")
+              "apart (higher helps tracking); _vs_input likewise. Over many "
+              "clips flicker_vs_input and matches_vs_input are ratios of the "
+              "means. ms: per "
+              "frame on this machine, mean and 99th percentile; not given "
+              "when clips ran side by side (--jobs).")
 
 
 def main():
@@ -605,10 +696,20 @@ def main():
     i.add_argument("--save", action="store_true",
                    help="keep every method's pictures")
     v = sub.add_parser("video")
-    v.add_argument("--clip", required=True)
+    v.add_argument("--clip", required=True, nargs="+",
+                   help="video files, folders of one clip's numbered "
+                   "pictures, or a folder of either")
     v.add_argument("--out", required=True)
     v.add_argument("--methods")
     v.add_argument("--seconds", type=float, default=20)
+    v.add_argument("--start", type=float, default=0,
+                   help="seconds to skip at the start of each clip")
+    v.add_argument("--fps", type=float, default=30,
+                   help="frame rate of a folder of pictures")
+    v.add_argument("--size", default="1280x720",
+                   help="WxH every clip is scaled to, or 'native'")
+    v.add_argument("--jobs", type=int, default=1,
+                   help="clips run side by side; times are then left out")
     v.add_argument("--save", action="store_true")
     a = ap.parse_args()
     (cmd_images if a.cmd == "images" else cmd_video)(a)
