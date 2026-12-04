@@ -9,6 +9,8 @@
 #   bench/rov/rov.sh effects               what each effect costs on the Pi, 1/2/4 threads
 #   bench/rov/rov.sh run CASE [SECONDS] [--g2g]
 #   bench/rov/rov.sh all [SECONDS] [--g2g] every case the vehicle can run
+#   bench/rov/rov.sh start CASE            only the Pi's side of a case, left running (for tests by hand)
+#   bench/rov/rov.sh view                  a live picture here, for aiming the camera (ends with `stop`)
 #   bench/rov/rov.sh stop                  stop whatever a run left behind (both ends)
 #   bench/rov/rov.sh restore               put the Pi back as `quiet` found it (sudo: asks you)
 #   bench/rov/rov.sh status                what is running on both ends
@@ -19,8 +21,13 @@
 #   ee-a-h264      hellion on the Pi sends the camera's own H.264 (no ffmpeg)
 #   ffmpeg-x264    ffmpeg alone: MJPEG -> libx264 -> RTP, ffmpeg receives
 #   ffmpeg-copy    ffmpeg alone: the camera's H.264 -> RTP, ffmpeg receives
+#   ffmpeg-tuned-x264, ffmpeg-tuned-copy
+#                  the same two, the sender given low-latency flags
 #   gst-x264       GStreamer alone: MJPEG -> x264enc -> RTP, GStreamer receives
 #   gst-copy       GStreamer alone: the camera's H.264 -> RTP, GStreamer receives
+#   x-gst-to-ffmpeg, x-ffmpeg-to-gst
+#                  the camera's H.264, one stack sending and the other receiving:
+#                  which end a stack's latency comes from (not part of `all`)
 #
 # Every case sends 1280x720 at 30 fps as H.264 over RTP to the laptop on
 # UDP $PORT, and the laptop decodes it. Each is measured the same way:
@@ -43,6 +50,7 @@
 #   CAM_H264=/dev/video2        its H.264 node
 #   PORT=5710                   RTP port (5610 is the installed hellion's)
 #   OUT=~/eeye-results/<date>-rov
+#   LATENCY_DIR=latency         where under OUT the --g2g runs go
 #   VERSION=0.3.4               the release whose binaries go to the Pi
 set -u
 set -o pipefail
@@ -59,9 +67,12 @@ OUT=${OUT:-$HOME/eeye-results/$(date +%F)-rov}
 KIT=$REPO/builddir/bench/kit
 RDIR=eeye-bench               # on the Pi, under its home
 LRUN=$OUT/.run                # this end's pid files and private frame bus
+# Not in `all`: one stack sends, the other receives, to tell which end a
+# stack's latency comes from. Both carry the camera's own H.264.
+XCASES="x-gst-to-ffmpeg x-ffmpeg-to-gst"
 ROV_CTL=18091
 TOP_CTL=18080
-CASES="ee-b ee-a-x264 ee-a-h264 ffmpeg-x264 ffmpeg-copy gst-x264 gst-copy"
+CASES="ee-b ee-a-x264 ee-a-h264 ffmpeg-x264 ffmpeg-copy ffmpeg-tuned-x264 ffmpeg-tuned-copy gst-x264 gst-copy"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'rov.sh: %s\n' "$*" >&2; exit 1; }
@@ -105,6 +116,8 @@ cmd_check() {
     for t in ffmpeg gst-launch-1.0 uv gh; do
       command -v $t >/dev/null && say "$t: $(command -v $t)" || say "!! $t: not installed here"
     done
+    # The versions measured: a paper has to name them.
+    say "versions here: $(ffmpeg -version 2>/dev/null | head -1 | cut -d' ' -f1-3); $(gst-launch-1.0 --version 2>/dev/null | sed -n 2p)"
     # What this end needs to receive the GStreamer cases.
     if command -v gst-inspect-1.0 >/dev/null; then
       for t in rtph264depay rtpjitterbuffer avdec_h264; do
@@ -124,9 +137,15 @@ echo "governor: \$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/
 echo "load: \$(cut -d' ' -f1-3 /proc/loadavg)"
 echo "installed eeye, hellion: \$(systemctl is-active eeye hellion 2>/dev/null | paste -sd' ')"
 echo "apt timers: \$(systemctl is-active apt-daily.timer apt-daily-upgrade.timer 2>/dev/null | paste -sd' ')"
-for p in unattended-upgr apt-get dpkg; do pgrep -x \$p >/dev/null && echo "!! \$p is running: it holds a core, wait for it or stop it before measuring"; done
+# unattended-upgrade-shutdown is a waiter that is always there and idle: not it.
+for p in unattended-upgr apt-get dpkg; do ps -C \$p -o args= 2>/dev/null | grep -v -e '-shutdown' | grep -q . && echo "!! \$p is running: it holds a core, wait for it or stop it before measuring"; done
+command -v dpkg >/dev/null && [ -n "\$(dpkg --audit 2>/dev/null)" ] && echo "!! dpkg --audit reports half-installed packages (a shutdown during apt?): tell the Pi's owner before measuring"
+# hangar is the lab's other user of this Pi: its encoder holds the camera, and it may have the vehicle armed.
+pgrep -x hangard >/dev/null && echo "!! hangard is running (pid \$(pgrep -x hangard | paste -sd' ')): hangar may hold the camera. It is stopped with hangar's own lab.sh down, never from here"
+for q in /proc/[0-9]*; do ls -l \$q/fd 2>/dev/null | grep -q '/dev/video' && echo "!! \$(cat \$q/comm) (pid \${q#/proc/}) has a camera node open"; done
 for t in ffmpeg gst-launch-1.0 v4l2-ctl python3; do command -v \$t >/dev/null && echo "\$t: yes" || echo "!! \$t: not installed on the Pi"; done
 command -v gst-inspect-1.0 >/dev/null && for e in x264enc rtph264pay h264parse jpegdec; do gst-inspect-1.0 \$e >/dev/null 2>&1 && echo "gst \$e: yes" || echo "!! gst \$e: missing"; done
+echo "versions: \$(ffmpeg -version 2>/dev/null | head -1 | cut -d' ' -f1-3); \$(gst-launch-1.0 --version 2>/dev/null | sed -n 2p); x264 \$(dpkg-query -W -f='\${Version}' 'libx264-*' 2>/dev/null | head -1)"
 echo "video group: \$(id -nG | tr ' ' '\\n' | grep -c '^video\$')"
 echo "cameras:"; for d in /dev/video*; do [ -e \$d ] && echo "  \$d \$(cat /sys/class/video4linux/\${d##*/}/name 2>/dev/null)"; done
 [ -d ~/$RDIR ] && echo "kit on the Pi: \$(cat ~/$RDIR/KIT 2>/dev/null | head -1)" || echo "kit on the Pi: none (rov.sh deploy)"
@@ -166,6 +185,7 @@ cmd_kit() {
   *) die "no kit for a $arch Pi" ;;
   esac
   chmod 755 "$KIT"/{eeye,hellion,ee_run,bus_cat}
+  echo "$arch" >"$KIT/ARCH"
   cp "$HERE/psample.py" "$KIT/"
   cp "$HERE"/effects/*.json "$KIT/cases/"
   { say "kit made $(date -Is) from $(git -C "$REPO" describe --tags --always --dirty)"; [ -f "$KIT/BUILD" ] && sed 's/^/bench tools: /' "$KIT/BUILD"; } >>"$KIT/KIT"
@@ -174,7 +194,9 @@ cmd_kit() {
 }
 
 cmd_deploy() {
-  [ -f "$KIT/KIT" ] || cmd_kit
+  # A kit left by a dry run (ROV=local) is for this machine, not the Pi.
+  local arch; arch=$(remote_arch) || die "cannot ask the Pi its architecture"
+  [ -f "$KIT/KIT" ] && [ "$(cat "$KIT/ARCH" 2>/dev/null)" = "$arch" ] || cmd_kit "$arch"
   PUT "$KIT" "$RDIR" || die "copy to the Pi failed"
   R <<EOF || die "the kit does not run on the Pi"
 cd ~/$RDIR && sha256sum --quiet -c SHA256SUMS && mkdir -p run results && ./hellion --help >/dev/null 2>&1; ./ee_run 2>/dev/null; echo "kit in ~/$RDIR: \$(head -1 KIT)"
@@ -196,7 +218,7 @@ EOF
   say "Stopping them on the Pi (sudo will ask for the Pi's password):"
   RSUDO systemctl stop $UNITS
   R <<'EOF'
-for p in unattended-upgr apt-get dpkg; do pgrep -x $p >/dev/null && echo "!! $p is still running (stopping the timer does not end it): wait, or end it yourself"; done
+for p in unattended-upgr apt-get dpkg; do ps -C $p -o args= 2>/dev/null | grep -v -e '-shutdown' | grep -q . && echo "!! $p is still running (stopping the timer does not end it): wait, or end it yourself"; done
 echo "now: $(systemctl is-active eeye hellion apt-daily.timer apt-daily-upgrade.timer 2>/dev/null | paste -sd' ')"
 EOF
 }
@@ -227,13 +249,15 @@ cmd_camera() {
   R <<EOF | tee "$OUT/camera.txt"
 for d in /dev/video*; do
   [ -e \$d ] || continue
+  # The Pi's own decoder and image processor nodes are not cameras.
+  case "\$(cat /sys/class/video4linux/\${d##*/}/name 2>/dev/null)" in pispbe*|rpivid*|rpi-hevc*|bcm2835*) continue ;; esac
   echo "== \$d  \$(cat /sys/class/video4linux/\${d##*/}/name 2>/dev/null)"
   v4l2-ctl -d \$d --list-formats-ext 2>&1 | grep -E "^\\s*\\[|Size|Interval" | grep -E "\\[|1280x720|1920x1080" -A1 | grep -v '^--' | head -24
   v4l2-ctl -d \$d -L 2>/dev/null | grep -iE "key|bitrate|h264|exposure|gain|white" | head -12
 done
 cd ~/$RDIR || exit 1
 if systemctl is-active -q eeye hellion 2>/dev/null; then echo "!! the installed eeye/hellion hold the camera: rov.sh quiet first, then camera again for the clip"; exit 0; fi
-# 90 real frames for the effects timing: synthetic ones mislead (docs/effects.md).
+# 120 real frames (after the first 30) for the effects timing: synthetic ones mislead (docs/effects.md).
 ffmpeg -hide_banner -loglevel error -y -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 30 -i $CAM_MJPEG \
   -frames:v 120 -vf "select=gte(n\\,30),scale=1280:720:out_range=pc" -pix_fmt yuvj422p -f rawvideo run/clip.yuv &&
   ffmpeg -hide_banner -loglevel error -y -f rawvideo -pix_fmt yuvj422p -s 1280x720 -i run/clip.yuv -frames:v 1 -update 1 run/clip.jpg &&
@@ -327,11 +351,18 @@ EOF
     ;;
   ffmpeg-x264)
     echo "start ffmpeg ffmpeg -hide_banner -nostdin -loglevel warning -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 30 -i $CAM_MJPEG \$X264 \$RTP" ;;
-  ffmpeg-copy)
+  ffmpeg-copy | x-ffmpeg-to-gst)
     echo "start ffmpeg ffmpeg -hide_banner -nostdin -loglevel warning -f v4l2 -input_format h264 -video_size 1280x720 -framerate 30 -i $CAM_H264 -c:v copy -bsf:v dump_extra=freq=keyframe \$RTP" ;;
+  # The same two with what a careful user would add for latency: no input
+  # buffering, a single-threaded MJPEG decoder (frame threads hold frames
+  # back), frames passed as they come, every packet flushed.
+  ffmpeg-tuned-x264)
+    echo "start ffmpeg ffmpeg -hide_banner -nostdin -loglevel warning -fflags nobuffer -flags low_delay -threads 1 -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 30 -i $CAM_MJPEG \$X264 -fps_mode passthrough -flush_packets 1 -muxdelay 0 -muxpreload 0 \$RTP" ;;
+  ffmpeg-tuned-copy)
+    echo "start ffmpeg ffmpeg -hide_banner -nostdin -loglevel warning -fflags nobuffer -flags low_delay -f v4l2 -input_format h264 -video_size 1280x720 -framerate 30 -i $CAM_H264 -c:v copy -bsf:v dump_extra=freq=keyframe -flush_packets 1 -muxdelay 0 -muxpreload 0 \$RTP" ;;
   gst-x264)
     echo "start gst gst-launch-1.0 -q v4l2src device=$CAM_MJPEG ! image/jpeg,width=1280,height=720,framerate=30/1 ! jpegdec ! videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=4000 key-int-max=30 ! video/x-h264,profile=baseline ! rtph264pay config-interval=-1 pt=96 mtu=1200 ! udpsink host=$LAPTOP_IP port=$PORT sync=false" ;;
-  gst-copy)
+  gst-copy | x-gst-to-ffmpeg)
     echo "start gst gst-launch-1.0 -q v4l2src device=$CAM_H264 ! video/x-h264,width=1280,height=720,framerate=30/1 ! h264parse ! rtph264pay config-interval=-1 pt=96 mtu=1200 ! udpsink host=$LAPTOP_IP port=$PORT sync=false" ;;
   *) return 1 ;;
   esac
@@ -344,8 +375,8 @@ rov_names() {
   ee-b) echo "eeye hellion ffmpeg" ;;
   ee-a-x264) echo "hellion ffmpeg" ;;
   ee-a-h264) echo "hellion" ;;
-  ffmpeg-*) echo "ffmpeg" ;;
-  gst-*) echo "gst-launch-1.0" ;;
+  ffmpeg-* | x-ffmpeg-to-gst) echo "ffmpeg" ;;
+  gst-* | x-gst-to-ffmpeg) echo "gst-launch-1.0" ;;
   esac
 }
 
@@ -355,8 +386,10 @@ rov_names() {
 receiver() {
   case $1 in
   ee-*) echo "EEYE_BUS_DIR=$LRUN/bus $REPO/builddir/bench/bus_cat bench --timeout 30" ;;
-  ffmpeg-*) echo "ffmpeg -hide_banner -nostdin -loglevel error -protocol_whitelist file,udp,rtp -fflags nobuffer -flags low_delay -max_delay 0 -reorder_queue_size 0 -i $LRUN/bench.sdp -vf scale=1280:720 -pix_fmt gray -f rawvideo -" ;;
-  gst-*) echo "gst-launch-1.0 -q udpsrc port=$PORT caps=application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96 ! rtpjitterbuffer latency=0 ! rtph264depay ! avdec_h264 ! videoconvert ! videoscale ! video/x-raw,format=GRAY8,width=1280,height=720 ! fdsink fd=1 sync=false" ;;
+  # The output flags are hellion's own decoder's (hellion/ffmpeg.c): without
+  # them the rawvideo encoder holds each frame until the next one is in.
+  ffmpeg-* | x-gst-to-ffmpeg) echo "ffmpeg -hide_banner -nostdin -loglevel error -protocol_whitelist file,udp,rtp -fflags nobuffer -flags low_delay -max_delay 0 -reorder_queue_size 0 -i $LRUN/bench.sdp -vf scale=1280:720 -pix_fmt gray -thread_type slice -f rawvideo -flush_packets 1 -" ;;
+  gst-* | x-ffmpeg-to-gst) echo "gst-launch-1.0 -q udpsrc port=$PORT caps=application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96 ! rtpjitterbuffer latency=0 ! rtph264depay ! avdec_h264 ! videoconvert ! videoscale ! video/x-raw,format=GRAY8,width=1280,height=720 ! fdsink fd=1 sync=false" ;;
   esac
 }
 
@@ -377,17 +410,43 @@ cmd_stop() {
   done
 }
 
+# A live picture for aiming the camera: hellion on the Pi sends the camera's
+# own H.264, ffplay shows it here. `rov.sh stop` ends both.
+cmd_view() {
+  need_out
+  cmd_stop
+  cat >"$LRUN/bench.sdp" <<EOF
+v=0
+o=- 0 0 IN IP4 127.0.0.1
+s=bench
+c=IN IP4 0.0.0.0
+t=0 0
+m=video $PORT RTP/AVP 96
+a=rtpmap:96 H264/90000
+a=fmtp:96 packetization-mode=1
+EOF
+  rov_script ee-a-h264 | R
+  setsid nohup ffplay -hide_banner -loglevel error -protocol_whitelist file,udp,rtp -fflags nobuffer -flags low_delay \
+    -window_title "rov.sh view" -x 640 -y 360 "$LRUN/bench.sdp" >"$LRUN/view.log" 2>&1 </dev/null &
+  echo $! >"$LRUN/view.pid"
+  say "a window with the camera's picture is open; end it with: rov.sh stop"
+}
+
 cmd_run() {
   local case=${1:-} seconds=60 g2g=no a
   shift || true
   for a in "$@"; do
     case $a in --g2g) g2g=yes ;; *[!0-9]* | '') die "run: what is \"$a\"?" ;; *) seconds=$a ;; esac
   done
-  echo " $CASES " | grep -q " $case " || die "run: CASE is one of: $CASES"
+  echo " $CASES $XCASES " | grep -q " $case " || die "run: CASE is one of: $CASES $XCASES"
   need_out
   [ -x "$REPO/builddir/bench/bus_cat" ] || make -s -C "$REPO/bench" >/dev/null || die "bench tools did not build"
   [ -x "$REPO/builddir/hellion" ] || make -s -C "$REPO" >/dev/null || die "hellion did not build here"
-  local d=$OUT/$case
+  # A latency run gets a folder of its own: it must not replace the case's
+  # cost run. LATENCY_DIR=latency-2 for a second pass.
+  local top=$OUT
+  [ $g2g = yes ] && top=$OUT/${LATENCY_DIR:-latency}
+  local d=$top/$case
   mkdir -p "$d"; rm -f "$d"/*
   cmd_stop
   say "== $case, ${seconds}s$([ $g2g = yes ] && echo ', with latency through the lens')"
@@ -446,7 +505,7 @@ EOF
   cmd_stop
   GET "$RDIR/run/psample.csv" "$d/pi-psample.csv"
   for f in eeye hellion ffmpeg gst; do GET "$RDIR/run/$f.log" "$d/pi-$f.log"; done
-  python3 "$HERE/summary.py" "$OUT" "$case"
+  python3 "$HERE/summary.py" "$top" "$case"
 }
 
 cmd_all() {
@@ -489,7 +548,9 @@ camera) cmd_camera ;;
 effects) cmd_effects ;;
 run) shift; cmd_run "$@" ;;
 all) shift; cmd_all "$@" ;;
+start) cmd_stop; rov_script "${2:-}" | R ;;
+view) cmd_view ;;
 stop) cmd_stop ;;
 status) cmd_status ;;
-*) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+*) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

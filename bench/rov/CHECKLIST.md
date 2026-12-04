@@ -2,7 +2,8 @@
 
 What to do at the lab, in order, with `bench/rov/rov.sh`. It measures electric-eye's
 three ways of sending video and four baselines on the vehicle's own Pi, camera and
-tether. Allow about an hour.
+tether. Allow two hours: the first session (2026-12-04) took longer than that with
+its interruptions.
 
 **What it touches.** The Pi's camera, CPU and `~/eeye-bench`. It never talks to the
 autopilot and never sends a MAVLink message, so arming state is not its business; keep
@@ -19,7 +20,8 @@ From the lab visits of 2026-11-09 to 11-25; `rov.sh check` tells you what is tru
 |---|---|
 | Pi | Raspberry Pi 5, 8 GB, Ubuntu 24.04 (not BlueOS), passive heatsink |
 | Address | Pi `192.168.2.10`, login `bluerov2`; laptop `192.168.2.1` on the USB Ethernet adapter (NetworkManager profile `BlueROV`), over the Fathom-X tether |
-| Camera | USB, MJPEG on `/dev/video0`, its own H.264 on `/dev/video2`: no V4L2 controls there (no keyframe request, no bitrate), a keyframe about every 30 frames, about 11 Mbit/s |
+| Camera | USB, MJPEG on `/dev/video0`, its own H.264 on `/dev/video2`: picture controls there (brightness, gain, exposure; seen 2026-12-03) but no keyframe request and no bitrate, a keyframe about every 30 frames, about 11 Mbit/s |
+| hangar | the lab's other software on this Pi (`~/hangar-root`). If `check` says `hangard` is running it may hold the camera: it is stopped with hangar's own `lab.sh down`, never by this bench |
 | sudo on the Pi | asks for a password: `quiet` and `restore` prompt you in your terminal |
 | Clock | no RTC; it has been days off after a power cycle |
 | Heat | 50 to 62 °C in normal use with the heatsink; four busy cores reach the soft limit (83 to 85 °C) within about a minute |
@@ -64,6 +66,10 @@ everything after.
 Point the camera at something with detail for the clip (not a blank wall): hysteresis
 and edge counts depend on the scene.
 
+`bench/rov/rov.sh view` opens a window here with the camera's live picture, for
+aiming; `rov.sh stop` closes it. A frame from the Pi shows the same without a window:
+it is worth looking at one before every block of runs.
+
 ```sh
 bench/rov/rov.sh effects    # every effect, 1/2/4 threads, on the Pi -> effects.txt
 ```
@@ -77,6 +83,10 @@ bench/rov/rov.sh all 120    # every case, two minutes each, with a cool-down bet
 ```
 Cost on the Pi and decoded frame rate on the laptop for each case, into
 `summary.md`. Watch for `!!` lines: a throttled run is marked, and should be repeated.
+**Nothing in the camera's view may move for the whole of it, and neither may the
+camera**: x264's cost follows the picture, so a person walking through one case and
+not another is a difference between the cases. A cluttered bench that nobody passes
+is right. If the camera has to move, stop (`rov.sh stop`) and start `all` again.
 
 Then latency. Put the Pi's camera in front of the laptop's screen so the whole screen
 is in the picture and fills most of it, in a dim room if the screen reflects. Then:
@@ -89,10 +99,20 @@ bench/rov/rov.sh run ffmpeg-copy 60 --g2g
 bench/rov/rov.sh run gst-copy 60 --g2g
 bench/rov/rov.sh run ffmpeg-x264 60 --g2g
 bench/rov/rov.sh run gst-x264 60 --g2g
+bench/rov/rov.sh run ffmpeg-tuned-copy 60 --g2g
+bench/rov/rov.sh run ffmpeg-tuned-x264 60 --g2g
 ```
+These go to `latency/` under the results, apart from the cost runs; a second pass
+with `LATENCY_DIR=latency-2` in front. `x-gst-to-ffmpeg` and `x-ffmpeg-to-gst` (one
+stack sending, the other receiving) are run the same way, in one block with `gst-copy`
+and `ffmpeg-copy` to compare them with.
 The screen shows a calibration (20 s) and then the running pattern. If calibration
 fails it says which cell the camera did not see. Do not move the camera or the laptop
-between cases. Run the set twice if there is time: the second pass shows how far the
+between cases, and do not use the laptop while a pattern is up. A good aim has the
+camera head-on, the whole screen in the picture and filling most of it, and no lamp
+reflected in it; then 4 to 9 % of frames are unreadable and medians repeat within
+3 ms. If many more are unreadable (it was 64 % once, cause not found), compare that
+block's runs with each other only. Run the set twice if there is time: the second pass shows how far the
 figures repeat.
 
 What the pilot actually sees in QGroundControl cannot be read by a program. For that
@@ -111,6 +131,11 @@ Other things worth doing while connected, by hand:
 - **`install.sh --camera-h264`** has never run on a real Pi. It needs sudo and replaces
   the installed config (kept as `.bak`), so it is the lab's call; if it is run, run
   `sudo ./install.sh --camera-h264 off` afterwards unless they want to keep it.
+
+**If the Pi restarts** (it did once by itself, and once when its power was pulled):
+its own `eeye`, `hellion` and apt timers are running again and hold the camera. Run
+`quiet` again; what it recorded the first time is kept, so `restore` still puts back
+what was found. Any run in progress is void.
 
 ## Before leaving the lab
 

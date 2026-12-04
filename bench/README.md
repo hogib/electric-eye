@@ -19,19 +19,41 @@ ROV=local bench/rov/rov.sh check             # a dry run of a vehicle session on
 
 ## Status
 
-Built and run on the development laptop only. **No figure in the paper should come
-from a run on this laptop except the quality scores**, which do not depend on the
-machine. The vehicle session has been dry-run with a webcam in place of the Pi
-(`ROV=local`), which shows that it runs, not what it will measure.
+Run on the vehicle once, on 2026-12-04 (Raspberry Pi 5, Ubuntu 24.04, the vehicle's
+USB camera, the Fathom-X tether), with v0.3.4's arm64 binaries. **No figure in the
+paper should come from a run on the development laptop except the quality scores**,
+which do not depend on the machine. The session's files are in
+`~/eeye-results/2026-12-04-rov/` on the laptop, with a `README.md` that says which
+folders are results and which are void; quote from there.
 
 | | State |
 |---|---|
-| Effects timing (`rov.sh effects`) | runs; needs the Pi |
-| Cost of each transport case (`rov.sh run`, `all`) | all seven cases run in the dry run and deliver 30 fps; the three H.264 ones with a v4l2loopback device carrying H.264 as the camera (`CAM_H264=/dev/video10`), not a camera that encodes |
-| Latency through the lens (`g2g.py`) | passes its self-test against a simulated screen and camera; has not yet looked at a real screen through a real camera |
-| Quality on stills and video (`quality.py`) | runs on synthetic pictures; needs a real dataset (below) |
+| Effects timing (`rov.sh effects`) | run on the Pi, once, governor `ondemand` |
+| Cost of each transport case (`rov.sh all`) | run on the Pi: nine cases, 120 s each, one pass, on a scene that did not move |
+| Latency through the lens (`g2g.py`) | run on the vehicle: two passes of the seven first cases, one of the tuned ffmpeg pair, one of the cross cases (that one with two frames in three unreadable: see below) |
+| A restart of the laptop's side; the tether unplugged | done by hand, timed from logs: frames arriving, not whether each was undamaged |
+| A keyframe request | **not tested**: the bench's two ends have no control link, so none is ever sent |
+| Quality on stills (`quality.py images`) | run on UIEB's 890 pictures (2026-11-28, `~/eeye-results/quality-uieb/`) |
+| Quality on video (`quality.py video`) | runs on synthetic pictures; no real clip yet |
 | Transport under packet loss and delay | **not built**: it needs `tc netem`, so root, and a design for what is compared |
 | A learned baseline (FUnIE-GAN or similar) | **not wired in**: the `--external` hook is there, the model is not |
+
+What the first session showed about the bench itself:
+
+- **The ffmpeg receiver was unfair as first written.** It lacked the two output flags
+  hellion's own decoder has (`-thread_type slice -flush_packets 1`); with them it is
+  about 32 ms quicker. The first pass's two ffmpeg rows are superseded for that reason.
+- **ffmpeg is slower than hellion and GStreamer at both ends**, sender more than
+  receiver (`x-gst-to-ffmpeg`, `x-ffmpeg-to-gst`), and low-latency flags on the sender
+  (`ffmpeg-tuned-*`) change little. Why is not known.
+- **The latency tool needs a good aim and repeats well when it has one**: medians
+  within 3 ms between passes with about 8 % of frames unreadable. In the last block
+  64 % were unreadable and the same case read 5 ms lower; the cause was not found (a
+  darker room is a guess). Compare runs of one block with each other.
+- **The scene must not move during the cost runs**, and neither may the camera: x264's
+  cost follows the picture. A still scene is the easy end for the encoders, which is to
+  be said next to the table.
+- The Pi restarted by itself once during the session, for a reason not found.
 
 ## What each tool measures
 
@@ -92,9 +114,11 @@ Transport, on the vehicle (`rov/rov.sh`):
 |---|---|---|
 | `ffmpeg-x264`, `gst-x264` | MJPEG from the camera, encoded with x264 `ultrafast`/`zerolatency` at 4 Mbit/s, sent as RTP | `ee-a-x264`, `ee-b`: the same encoder under hellion |
 | `ffmpeg-copy`, `gst-copy` | the camera's own H.264 sent as RTP | `ee-a-h264`: hellion's own packetizer |
+| `ffmpeg-tuned-x264`, `ffmpeg-tuned-copy` | the two ffmpeg cases with low-latency flags on the sender (no input buffering, one decoder thread, frames passed as they come, every packet flushed) | the plain ffmpeg cases: what tuning buys |
+| `x-gst-to-ffmpeg`, `x-ffmpeg-to-gst` | the camera's own H.264, one stack sending and the other receiving; not part of `all` | `gst-copy`, `ffmpeg-copy`: which end the difference comes from |
 
 Each stack is received by itself with its low-latency settings (ffmpeg with the flags
-hellion gives its decoder; GStreamer with `rtpjitterbuffer latency=0`). BlueOS is not a
+hellion gives its decoder, input and output; GStreamer with `rtpjitterbuffer latency=0`). BlueOS is not a
 case because this vehicle's Pi does not run it; where one does, its UDP stream on 5600
 can be measured with `g2g.py` and the `gst-*` receiver unchanged.
 

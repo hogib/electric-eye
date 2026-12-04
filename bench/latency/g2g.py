@@ -429,6 +429,12 @@ def main():
     th = threading.Thread(target=reader, args=(a.source, w, h, decoder, stop),
                           daemon=True)
     th.start()
+    # Calibration starts with the first frame, not with the receiver: a
+    # decoder that joins mid-stream shows nothing until the next keyframe,
+    # and the dark step would pass with no picture of it.
+    t0 = time.monotonic()
+    while decoder.frames == 0 and time.monotonic() - t0 < 15:
+        time.sleep(0.05)
     plan = make_plan(a.hold, a.seconds, None)
     ok = run_plan(plan, decoder,
                   lambda p: run_screen(shown, p, a.hz, a.windowed))
