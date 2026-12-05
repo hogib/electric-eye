@@ -34,7 +34,7 @@ folders are results and which are void; quote from there.
 | A restart of the laptop's side; the tether unplugged | done by hand, timed from logs: frames arriving, not whether each was undamaged |
 | A keyframe request | **not tested**: the bench's two ends have no control link, so none is ever sent |
 | Quality on stills (`quality.py images`) | run on UIEB's 890 pictures (2026-11-28, `~/eeye-results/quality-uieb/`) |
-| Quality on video (`quality.py video`) | run on Brackish's 89 clips at 1280x720 and on two AQUALOC sequences at their own size (2026-12-04, `~/eeye-results/quality-brackish/`, `quality-brackish-timed/`, `quality-aqualoc/`); none is the vehicle's own footage. Its times are this laptop's: the Pi's come from `rov.sh quality`, not yet run there |
+| Quality on video (`quality.py video`) | run on Brackish's 89 clips at 1280x720 and on two AQUALOC sequences at their own size (2026-12-04, `~/eeye-results/quality-brackish-warp/`, `quality-aqualoc-warp/`, with the warping error and the correction without its smoothing; times from `quality-brackish-timed/`); none is the vehicle's own footage. Its times are this laptop's: the Pi's come from `rov.sh quality`, not yet run there |
 | Transport under packet loss and delay | **not built**: it needs `tc netem`, so root, and a design for what is compared |
 | A learned baseline (FUnIE-GAN or similar) | **not wired in**: the `--external` hook is there, the model is not |
 

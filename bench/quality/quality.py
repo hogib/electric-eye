@@ -26,6 +26,11 @@ The methods
                     back: the floor every eeye figure should be read from
   eeye-auto         eeye's auto visibility, run by ee_run, which links
                     eeye's own sources (make -C bench)
+  eeye-auto-unsmoothed
+                    video only, and only when named in --methods: the
+                    same with every frame taken as its own picture, so
+                    without the smoothing over time. What the smoothing
+                    buys is the difference between the two
   clahe             CLAHE on L of CIELAB (OpenCV), clip 2.0, 8x8 tiles
   grayworld         gray-world white balance (OpenCV xphoto)
   grayworld-clahe   the two together: what one would write in an afternoon
@@ -279,6 +284,8 @@ EE_METHODS = {
     "eeye-auto": {"auto_visibility": True, "chain": []},
 }
 ALL = list(EE_METHODS) + list(PY_METHODS)
+# Not in ALL: an ablation, for video, asked for by name.
+EE_METHODS["eeye-auto-unsmoothed"] = EE_METHODS["eeye-auto"]
 
 
 # ---- metrics ------------------------------------------------------------------
@@ -381,6 +388,53 @@ def orb_matches(d1, d2):
 def tile_means(bgr, n=8):
     y = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     return cv2.resize(y, (n, n), interpolation=cv2.INTER_AREA)
+
+
+def flows(frames, step=3):
+    """The motion in the input, for warp_error: for every third pair of
+    consecutive frames, where each pixel of the first is found in the
+    second (dense optical flow, OpenCV's DIS), and which pixels can be
+    followed at all: those whose flow there and back agrees (Sundaram
+    et al., ECCV 2010) and that stay inside the picture."""
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    h, w = frames[0].shape[:2]
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32),
+                         np.arange(h, dtype=np.float32))
+    out = []
+    for i in range(0, len(frames) - 1, step):
+        a = cv2.cvtColor(frames[i], cv2.COLOR_BGR2GRAY)
+        b = cv2.cvtColor(frames[i + 1], cv2.COLOR_BGR2GRAY)
+        f = dis.calc(a, b, None)
+        back = dis.calc(b, a, None)
+        mx, my = gx + f[:, :, 0], gy + f[:, :, 1]
+        back = cv2.remap(back, mx, my, cv2.INTER_LINEAR)
+        d = f + back
+        ok = ((mx >= 0) & (mx <= w - 1) & (my >= 0) & (my <= h - 1) &
+              ((d * d).sum(2) < 0.01 * ((f * f).sum(2) +
+                                        (back * back).sum(2)) + 0.5))
+        if ok.mean() >= 0.05:
+            out.append((i, f.astype(np.float16), ok))
+    return out, (gx, gy)
+
+
+def warp_error(outs, flw):
+    """Temporal inconsistency apart from scene motion, as Lai et al.
+    (ECCV 2018) measure it but in mean absolute grey levels: the next
+    output frame is pulled back along the input's motion and compared
+    with this one, over the pixels that can be followed. Returns it and
+    the outputs' mean contrast (the standard deviation of luma)."""
+    pairs, (gx, gy) = flw
+    errs, con = [], []
+    for i, f, ok in pairs:
+        f = f.astype(np.float32)
+        a = cv2.cvtColor(outs[i], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        b = cv2.cvtColor(outs[i + 1], cv2.COLOR_BGR2GRAY)
+        b = cv2.remap(b, gx + f[:, :, 0], gy + f[:, :, 1], cv2.INTER_LINEAR)
+        errs.append(float(np.abs(a - b)[ok].mean()))
+        con.append(float(a.std()))
+    if not errs:
+        return None, None
+    return float(np.mean(errs)), float(np.mean(con))
 
 
 # ---- running ------------------------------------------------------------------
@@ -561,9 +615,11 @@ def video_one(job):
     name = os.path.basename(os.path.normpath(clip))
     methods = a.methods.split(",") if a.methods else ALL
     rows, base = [], {}
+    flw = flows(frames)
     for m in ["identity"] + [x for x in methods if x != "identity"]:
         if m in EE_METHODS:
-            outs, timing = ee_run(frames, EE_METHODS[m], still=False, fps=fps)
+            outs, timing = ee_run(frames, EE_METHODS[m], fps=fps,
+                                  still=m.endswith("-unsmoothed"))
             ms_mean, ms_p99 = timing["ms_mean"], timing["ms_p99"]
         else:
             outs, times = [], []
@@ -586,14 +642,22 @@ def video_one(job):
         desc = [orb(o)[1] for o in outs[::3]]
         matches = float(np.mean([orb_matches(desc[i - 1], desc[i])
                                  for i in range(1, len(desc))]))
+        warp, con = warp_error(outs, flw)
+        wrel = None if warp is None else warp / max(con, 1e-6)
         if m == "identity":
-            base = {"flicker": flicker, "matches": matches, "rel": rel}
+            base = {"flicker": flicker, "matches": matches, "rel": rel,
+                    "warp": warp, "wrel": wrel}
         rows.append({
             "clip": name, "frames": len(frames),
             "size": "%dx%d" % (frames[0].shape[1], frames[0].shape[0]),
             "method": m, "flicker": flicker,
             "flicker_vs_input": flicker / max(base["flicker"], 1e-6),
             "flicker_rel_vs_input": rel / max(base["rel"], 1e-6),
+            "warp": warp,
+            "warp_vs_input": None if warp is None else
+            warp / max(base["warp"], 1e-6),
+            "warp_rel_vs_input": None if warp is None else
+            wrel / max(base["wrel"], 1e-6),
             "matches": matches,
             "matches_vs_input": matches / max(base["matches"], 1e-6),
             "uciqe": float(np.mean([uciqe(o) for o in outs[::10]])),
@@ -641,7 +705,8 @@ def cmd_video(a):
             rows += r
     if not rows:
         sys.exit("quality: no clip could be read")
-    keys = ["flicker", "flicker_vs_input", "flicker_rel_vs_input", "matches",
+    keys = ["flicker", "flicker_vs_input", "flicker_rel_vs_input", "warp",
+            "warp_vs_input", "warp_rel_vs_input", "matches",
             "matches_vs_input", "uciqe", "ms_mean", "ms_p99"]
     with open(os.path.join(a.out, "per-clip.csv"), "w", newline="") as f:
         wr = csv.DictWriter(f, ["clip", "frames", "size", "method"] + keys)
@@ -653,14 +718,15 @@ def cmd_video(a):
         # per-clip ratios is ruled by the clips whose input has next to
         # nothing to match. per-clip.csv keeps each clip's own ratio.
         def mean(m, k):
-            v = [r[k] for r in rows if r["method"] == m]
-            return sum(v) / len(v)
+            v = [r[k] for r in rows if r["method"] == m and r[k] is not None]
+            return sum(v) / len(v) if v else 0.0
         rows = [dict(r) for r in rows]
-        for k in ("flicker", "matches"):
+        for k in ("flicker", "warp", "matches"):
             ratio = {m: mean(m, k) / max(mean("identity", k), 1e-6)
                      for m in {r["method"] for r in rows}}
             for r in rows:
-                r[k + "_vs_input"] = ratio[r["method"]]
+                if r[k] is not None:
+                    r[k + "_vs_input"] = ratio[r["method"]]
     if a.methods and "identity" not in a.methods.split(","):
         rows = [r for r in rows if r["method"] != "identity"] or rows
     sizes = sorted({r["size"] for r in rows})
@@ -674,9 +740,15 @@ def cmd_video(a):
               "steadier); _vs_input is that over the untouched clip's, so 1.0 "
               "adds none; _rel_ divides each by its own picture's contrast "
               "first, so a contrast gain alone does not count as flicker. "
+              "warp: the change between consecutive frames that the scene's "
+              "motion does not explain, in grey levels: the next frame is "
+              "pulled back along the input's optical flow and compared, "
+              "where the flow can be trusted (lower is steadier); _vs_input "
+              "and _rel_ as for flicker, the contrast being the standard "
+              "deviation of luma. "
               "matches: ORB features matched between frames three "
               "apart (higher helps tracking); _vs_input likewise. Over many "
-              "clips flicker_vs_input and matches_vs_input are ratios of the "
+              "clips flicker_vs_input, warp_vs_input and matches_vs_input are ratios of the "
               "means. ms: per "
               "frame on this machine, mean and 99th percentile; not given "
               "when clips ran side by side (--jobs).")
